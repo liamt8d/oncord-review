@@ -7,6 +7,8 @@
 Data" in menus. Private fields (SENSITIVE) are left out, unless a setting says otherwise."""
 
 import json
+import re
+import threading
 import time
 
 import host
@@ -41,6 +43,7 @@ RESTART_NEEDED = False
 
 FILE = "native-view-raw.txt"
 MAX_LINES = 300  # as in native.c
+_LOCK = threading.Lock()
 _LAST = {"json": "", "content": "", "id": ""}
 
 SETTINGS = define_settings(
@@ -107,12 +110,13 @@ def _size_label(text):
     return f"{size / 1024:.1f} KB" if size >= 1024 else f"{size} B"
 
 
+def _physical_lines(text):
+    return re.split(r"\r\n|\r|\n", text)
+
+
 def _open_modal(title, sub, raw, content="", item_id=""):
     if not oncord_native.plugin_active("view-raw"):
         return False
-    _LAST["json"] = raw
-    _LAST["content"] = content
-    _LAST["id"] = str(item_id or "")
     lines = [_line("open", time.time_ns(), one_line(title), one_line(sub))]
     lines.append(_line("button", "Copy Raw JSON", "copy-json"))
     if content:
@@ -120,36 +124,53 @@ def _open_modal(title, sub, raw, content="", item_id=""):
     if item_id:
         lines.append(_line("button", "Copy ID", "copy-id"))
 
+    json_lines = _physical_lines(raw)
     body = []
     if content:
+        content_lines = _physical_lines(content) or [content]
+        # Keep room for CONTENT header, RAW JSON header, a JSON line preview, and its notice if truncated.
+        reserve_json = 1 + (1 if len(json_lines) > 1 else 0)
+        max_content = MAX_LINES - 2 - reserve_json
+        content_truncated = len(content_lines) > max_content
+        shown_content = max(1, max_content - 1) if content_truncated else len(content_lines)
         body.append(_line("section", "CONTENT"))
-        body.extend(_line("line", row) for row in content.splitlines() or [content])
+        body.extend(_line("line", row) for row in content_lines[:shown_content])
+        if content_truncated:
+            body.append(
+                _line("line", f"... (showing first {shown_content} of {len(content_lines)} lines — use Copy Content for all)")
+            )
     body.append(_line("section", "RAW JSON"))
-    json_lines = raw.splitlines()
-    room = max(1, MAX_LINES - len(body) - 1)
+    room = MAX_LINES - len(body)
     truncated = len(json_lines) > room
-    body.extend(_line("line", row) for row in json_lines[:room])
+    shown_json = max(1, room - 1) if truncated else len(json_lines)
+    body.extend(_line("line", row) for row in json_lines[:shown_json])
     if truncated:
-        body.append(_line("line", f"... (showing first {room} of {len(json_lines)} lines — use Copy Raw JSON for all)"))
-    lines.extend(body[:MAX_LINES])
-    try:
-        write_atomic(paths.config_dir() / FILE, "".join(lines))
-    except OSError as e:
-        host.log_line(f"couldn't write {FILE}: {e}")
-        return False
+        body.append(_line("line", f"... (showing first {shown_json} of {len(json_lines)} lines — use Copy Raw JSON for all)"))
+    lines.extend(body)
+    payload = "".join(lines)
+    with _LOCK:
+        try:
+            write_atomic(paths.config_dir() / FILE, payload)
+        except OSError as e:
+            host.log_line(f"couldn't write {FILE}: {e}")
+            return False
+        _LAST["json"] = raw
+        _LAST["content"] = content
+        _LAST["id"] = str(item_id or "")
     return True
 
 
 def on_command(args):
     cmd = (args or "").strip()
-    if cmd == "copy-json":
-        text, ok = _LAST["json"], "Copied the raw data."
-    elif cmd == "copy-content":
-        text, ok = _LAST["content"], "Copied the message content."
-    elif cmd == "copy-id":
-        text, ok = _LAST["id"], f"Copied ID: {_LAST['id']}"
-    else:
-        return
+    with _LOCK:
+        if cmd == "copy-json":
+            text, ok = _LAST["json"], "Copied the raw data."
+        elif cmd == "copy-content":
+            text, ok = _LAST["content"], "Copied the message content."
+        elif cmd == "copy-id":
+            text, ok = _LAST["id"], f"Copied ID: {_LAST['id']}"
+        else:
+            return
     if not text:
         return
     notify(ok if copy_text(text) else "Couldn't reach the clipboard.")
@@ -161,7 +182,7 @@ def view(cid, mid):
         return problem
     raw = pretty(data)
     content = str(data.get("content") or "")
-    sub = f"message {mid} · {len(raw.splitlines())} lines · {_size_label(raw)}"
+    sub = f"message {mid} · {len(_physical_lines(raw))} lines · {_size_label(raw)}"
     if _open_modal("Raw Message Data", sub, raw, content=content, item_id=mid):
         return None
     msg = local_message(cid, "The raw data of a message. Only you see this.")
