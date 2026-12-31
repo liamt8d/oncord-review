@@ -7,7 +7,12 @@
 Data" in menus. Private fields (SENSITIVE) are left out, unless a setting says otherwise."""
 
 import json
+import time
 
+import host
+import oncord_native
+import paths
+from files import write_atomic
 from oncord_api import (
     api,
     copy_text,
@@ -17,18 +22,26 @@ from oncord_api import (
     local_message,
     message_button,
     message_menu,
+    notify,
     role_menu,
     send_event,
     server_menu,
     user_menu,
 )
+from texts import one_line
 
 NAME = "ViewRaw"
 DESCRIPTION = "Shows the raw data of messages, and copies that of people, servers and roles"
 LABEL = "Copy Raw Data"
 CATEGORY = "Developer"
 HOW = None
+NATIVE = True
+PARTLY_NATIVE = True
 RESTART_NEEDED = False
+
+FILE = "native-view-raw.txt"
+MAX_LINES = 300  # as in native.c
+_LAST = {"json": "", "content": "", "id": ""}
 
 SETTINGS = define_settings(
     NAME,
@@ -85,14 +98,76 @@ def pretty(data):
     return json.dumps(data, indent=4, sort_keys=store.sortKeys, ensure_ascii=False)
 
 
+def _line(kind, *parts):
+    return "\t".join([kind, *(str(p or "").replace("\r", " ").replace("\n", " ").replace("\t", "    ") for p in parts)]) + "\n"
+
+
+def _size_label(text):
+    size = len(text.encode("utf-8"))
+    return f"{size / 1024:.1f} KB" if size >= 1024 else f"{size} B"
+
+
+def _open_modal(title, sub, raw, content="", item_id=""):
+    if not oncord_native.plugin_active("view-raw"):
+        return False
+    _LAST["json"] = raw
+    _LAST["content"] = content
+    _LAST["id"] = str(item_id or "")
+    lines = [_line("open", time.time_ns(), one_line(title), one_line(sub))]
+    lines.append(_line("button", "Copy Raw JSON", "copy-json"))
+    if content:
+        lines.append(_line("button", "Copy Content", "copy-content"))
+    if item_id:
+        lines.append(_line("button", "Copy ID", "copy-id"))
+
+    body = []
+    if content:
+        body.append(_line("section", "CONTENT"))
+        body.extend(_line("line", row) for row in content.splitlines() or [content])
+    body.append(_line("section", "RAW JSON"))
+    json_lines = raw.splitlines()
+    room = max(1, MAX_LINES - len(body) - 1)
+    truncated = len(json_lines) > room
+    body.extend(_line("line", row) for row in json_lines[:room])
+    if truncated:
+        body.append(_line("line", f"... (showing first {room} of {len(json_lines)} lines — use Copy Raw JSON for all)"))
+    lines.extend(body[:MAX_LINES])
+    try:
+        write_atomic(paths.config_dir() / FILE, "".join(lines))
+    except OSError as e:
+        host.log_line(f"couldn't write {FILE}: {e}")
+        return False
+    return True
+
+
+def on_command(args):
+    cmd = (args or "").strip()
+    if cmd == "copy-json":
+        text, ok = _LAST["json"], "Copied the raw data."
+    elif cmd == "copy-content":
+        text, ok = _LAST["content"], "Copied the message content."
+    elif cmd == "copy-id":
+        text, ok = _LAST["id"], f"Copied ID: {_LAST['id']}"
+    else:
+        return
+    if not text:
+        return
+    notify(ok if copy_text(text) else "Couldn't reach the clipboard.")
+
+
 def view(cid, mid):
     data, problem = fetch_message(cid, mid)
     if problem:
         return problem
+    raw = pretty(data)
+    content = str(data.get("content") or "")
+    sub = f"message {mid} · {len(raw.splitlines())} lines · {_size_label(raw)}"
+    if _open_modal("Raw Message Data", sub, raw, content=content, item_id=mid):
+        return None
     msg = local_message(cid, "The raw data of a message. Only you see this.")
-    if data.get("content"):
-        local_file(msg, "content.txt", str(data["content"]))
-    local_file(msg, f"message-{mid}.json", pretty(data))
+    if content:
+        local_file(msg, "content.txt", content)
+    local_file(msg, f"message-{mid}.json", raw)
     send_event("MESSAGE_CREATE", msg)
     return None
 

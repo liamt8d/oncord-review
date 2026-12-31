@@ -50,12 +50,32 @@ def test_view_raw():
     assert menu("role", N, "copy", "9", "5") == "No such role."
     assert menu("server", N, "copy", "6") == "Discord said 404." and len(got) == n
     sent.clear()
+    vr.oncord_native.plugin_active = lambda name: False
     assert menu("button", N, "view", "11", "22") is None
     event, msg = sent[0]
     names = [a["filename"] for a in msg["attachments"]]
     assert event == "MESSAGE_CREATE" and msg["channel_id"] == "11" and names == ["content.txt", "message-22.json"]
     raw = local_only.file_answer(msg["attachments"][1]["url"].split(".com", 1)[1]).content
     assert json.loads(raw)["content"] == "hé"
+
+    written, notices, copied = [], [], []
+    vr.oncord_native.plugin_active = lambda name: name == "view-raw"
+    vr.write_atomic = lambda path, text: written.append((path.name, text))
+    vr.notify = lambda text: notices.append(text)
+    vr.copy_text = lambda text: copied.append(text) or True
+    sent.clear()
+    assert menu("button", N, "view", "11", "22") is None
+    assert not sent and written and written[0][0] == "native-view-raw.txt"
+    modal = written[0][1]
+    assert modal.startswith("open\t") and "\nbutton\tCopy Raw JSON\tcopy-json\n" in modal
+    assert "\nbutton\tCopy Content\tcopy-content\n" in modal and "\nbutton\tCopy ID\tcopy-id\n" in modal
+    assert "\nsection\tCONTENT\nline\thé\nsection\tRAW JSON\n" in modal
+    vr.on_command("copy-json")
+    vr.on_command("copy-content")
+    vr.on_command("copy-id")
+    assert json.loads(copied[0])["content"] == "hé" and copied[1] == "hé" and copied[2] == "22"
+    assert notices == ["Copied the raw data.", "Copied the message content.", "Copied ID: 22"]
+
     vr.copy_text = lambda t: False
     assert menu("server", N, "copy", "5") == "Couldn't reach the clipboard."
     print("ViewRaw ok")
