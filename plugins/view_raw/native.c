@@ -13,7 +13,7 @@
 #define VR_WIDTH 720.0f
 #define VR_HEIGHT 0.88f
 #define VR_MAX_LINES 300
-#define VR_LINE_CHARS 240
+#define VR_LINE_CHARS 4000
 #define VR_MAX_TOKS 4
 #define VR_MAX_BUTTONS 4
 
@@ -55,28 +55,43 @@ struct vr_data {
     struct vr_line line[VR_MAX_LINES];
 };
 
-// Pre-fits a segment once at parse time. If nbsp is set, converts leading ASCII spaces into NBSP
-// so gpui keeps indentation visually without changing the real JSON copied by Copy Raw JSON.
+// Pre-fits a segment once at parse time using heap buffers so full messages and long JSON values
+// aren't cut at 240 chars or pushed onto the stack. If nbsp is set, converts leading ASCII spaces
+// into NBSP so gpui keeps indentation visually without changing Copy Raw JSON.
 static const char *vr_keep_seg(const char *src, size_t len, int nbsp) {
-    char tmp[VR_LINE_CHARS * 4 + 8];
-    if (len >= sizeof tmp) len = sizeof tmp - 1;
+    size_t cap = VR_LINE_CHARS * 4 + 8;
+    char *tmp = malloc(cap);
+    char *fitted = malloc(cap);
+    char *out = nbsp ? malloc(cap) : NULL;
+    if (!tmp || !fitted || (nbsp && !out)) {
+        free(tmp);
+        free(fitted);
+        free(out);
+        return keep(" ");
+    }
+    if (len >= cap) len = cap - 1;
     memcpy(tmp, src, len);
     tmp[len] = 0;
 
-    char fitted[VR_LINE_CHARS * 4 + 8];
-    panel_fit(fitted, sizeof fitted, tmp, VR_LINE_CHARS);
-    if (!nbsp) return keep(fitted[0] ? fitted : " ");
-
-    char out[VR_LINE_CHARS * 4 + 8];
-    size_t i = 0, o = 0;
-    while (fitted[i] == ' ' && o + 2 < sizeof out - 1) {
-        out[o++] = '\xc2';
-        out[o++] = '\xa0';
-        i++;
+    panel_fit(fitted, cap, tmp, VR_LINE_CHARS);
+    free(tmp);
+    const char *res;
+    if (!nbsp) {
+        res = keep(fitted[0] ? fitted : " ");
+    } else {
+        size_t i = 0, o = 0;
+        while (fitted[i] == ' ' && o + 2 < cap - 1) {
+            out[o++] = '\xc2';
+            out[o++] = '\xa0';
+            i++;
+        }
+        while (fitted[i] && o < cap - 1) out[o++] = fitted[i++];
+        out[o] = 0;
+        res = keep(o ? out : " ");
     }
-    while (fitted[i] && o < sizeof out - 1) out[o++] = fitted[i++];
-    out[o] = 0;
-    return keep(o ? out : " ");
+    free(fitted);
+    free(out);
+    return res;
 }
 
 static void vr_push_tok(struct vr_line *ln, uint8_t color, const char *s, size_t len, int nbsp) {

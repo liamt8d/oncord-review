@@ -76,6 +76,37 @@ def test_view_raw():
     assert json.loads(copied[0])["content"] == "hé" and copied[1] == "hé" and copied[2] == "22"
     assert notices == ["Copied the raw data.", "Copied the message content.", "Copied ID: 22"]
 
+    # Paragraph longer than 240 chars is preserved intact (no truncation in feed)
+    long_para = "a" * 320 + "\u2028b\u0085c"
+    vr.fetch_message = lambda cid, mid: ({"id": mid, "channel_id": cid, "content": long_para}, None)
+    written.clear()
+    assert menu("button", N, "view", "11", "33") is None
+    modal_long = written[0][1]
+    assert f"\nsection\tCONTENT\nline\t{long_para}\nsection\tRAW JSON\n" in modal_long
+
+    # Huge content leaves room for RAW JSON section, preview line, and truncation notices within MAX_LINES
+    many_lines = "\n".join(f"row {i}" for i in range(350))
+    vr.fetch_message = lambda cid, mid: ({"id": mid, "channel_id": cid, "content": many_lines}, None)
+    written.clear()
+    assert menu("button", N, "view", "11", "44") is None
+    body_records = [ln for ln in written[0][1].splitlines() if ln.startswith(("section\t", "line\t"))]
+    assert len(body_records) <= vr.MAX_LINES
+    assert "section\tRAW JSON" in body_records
+    assert any("use Copy Content for all" in ln for ln in body_records)
+    assert any("use Copy Raw JSON for all" in ln for ln in body_records)
+
+    # Failed write_atomic leaves _LAST unchanged
+    prev = dict(vr._LAST)
+
+    def fail_write(_path, _text):
+        raise OSError("disk full")
+
+    vr.write_atomic = fail_write
+    vr.fetch_message = lambda cid, mid: ({"id": mid, "channel_id": cid, "content": "new"}, None)
+    sent.clear()
+    assert menu("button", N, "view", "11", "55") is None
+    assert sent and vr._LAST == prev
+
     vr.copy_text = lambda t: False
     assert menu("server", N, "copy", "5") == "Couldn't reach the clipboard."
     print("ViewRaw ok")
