@@ -14,11 +14,35 @@
 #define VR_HEIGHT 0.88f
 #define VR_MAX_LINES 300
 #define VR_LINE_CHARS 240
+#define VR_MAX_TOKS 4
 #define VR_MAX_BUTTONS 4
 
 enum {
     VR_KIND_LINE,
+    VR_KIND_CONTENT,
     VR_KIND_SECTION,
+};
+
+enum {
+    VR_C_TEXT,
+    VR_C_PUNCT,
+    VR_C_KEY,
+    VR_C_STR,
+    VR_C_NUM,
+    VR_C_BOOL,
+    VR_C_NULL,
+    VR_C_FAINT,
+};
+
+struct vr_tok {
+    uint8_t color;
+    const char *text;
+};
+
+struct vr_line {
+    uint8_t kind;
+    uint8_t ntoks;
+    struct vr_tok tok[VR_MAX_TOKS];
 };
 
 struct vr_data {
@@ -28,18 +52,22 @@ struct vr_data {
     struct {
         const char *label, *command;
     } button[VR_MAX_BUTTONS];
-    struct {
-        uint8_t kind;
-        const char *text;
-    } line[VR_MAX_LINES];
+    struct vr_line line[VR_MAX_LINES];
 };
 
-// Pre-fits a line once at parse time and turns leading ASCII spaces into NBSP so gpui keeps
-// indentation visually without changing the real JSON copied by Copy Raw JSON.
-static const char *vr_keep_line(const char *src) {
+// Pre-fits a segment once at parse time. If nbsp is set, converts leading ASCII spaces into NBSP
+// so gpui keeps indentation visually without changing the real JSON copied by Copy Raw JSON.
+static const char *vr_keep_seg(const char *src, size_t len, int nbsp) {
+    char tmp[VR_LINE_CHARS * 4 + 8];
+    if (len >= sizeof tmp) len = sizeof tmp - 1;
+    memcpy(tmp, src, len);
+    tmp[len] = 0;
+
     char fitted[VR_LINE_CHARS * 4 + 8];
+    panel_fit(fitted, sizeof fitted, tmp, VR_LINE_CHARS);
+    if (!nbsp) return keep(fitted[0] ? fitted : " ");
+
     char out[VR_LINE_CHARS * 4 + 8];
-    panel_fit(fitted, sizeof fitted, src, VR_LINE_CHARS);
     size_t i = 0, o = 0;
     while (fitted[i] == ' ' && o + 2 < sizeof out - 1) {
         out[o++] = '\xc2';
@@ -51,24 +79,132 @@ static const char *vr_keep_line(const char *src) {
     return keep(o ? out : " ");
 }
 
+static void vr_push_tok(struct vr_line *ln, uint8_t color, const char *s, size_t len, int nbsp) {
+    if (!len || ln->ntoks >= VR_MAX_TOKS) return;
+    ln->tok[ln->ntoks].color = color;
+    ln->tok[ln->ntoks].text = vr_keep_seg(s, len, nbsp);
+    ln->ntoks++;
+}
+
+static uint8_t vr_val_color(const char *v, size_t len) {
+    if (!len) return VR_C_TEXT;
+    if (v[0] == '"') return VR_C_STR;
+    if ((v[0] >= '0' && v[0] <= '9') || v[0] == '-') return VR_C_NUM;
+    if ((len == 4 && !memcmp(v, "true", 4)) || (len == 5 && !memcmp(v, "false", 5))) return VR_C_BOOL;
+    if (len == 4 && !memcmp(v, "null", 4)) return VR_C_NULL;
+    return VR_C_PUNCT;
+}
+
+static const char *vr_scan_string(const char *p) {
+    if (*p != '"') return p;
+    p++;
+    while (*p) {
+        if (*p == '\\' && p[1]) p += 2;
+        else if (*p == '"') return p + 1;
+        else p++;
+    }
+    return p;
+}
+
+static void vr_tokenize_json(struct vr_line *ln, const char *src) {
+    ln->kind = VR_KIND_LINE;
+    ln->ntoks = 0;
+
+    const char *p = src;
+    while (*p == ' ') p++;
+    size_t indent = (size_t)(p - src);
+    size_t total = strlen(src);
+
+    if (!*p) {
+        vr_push_tok(ln, VR_C_TEXT, " ", 1, 0);
+        return;
+    }
+    if (!strncmp(p, "... (", 5)) {
+        vr_push_tok(ln, VR_C_FAINT, src, total, 1);
+        return;
+    }
+
+    if (*p == '"') {
+        const char *endq = vr_scan_string(p);
+        if (*endq == ':') {
+            // "key": value[,]
+            const char *colon = endq;
+            const char *after = colon + 1;
+            while (*after == ' ') after++;
+            vr_push_tok(ln, VR_C_KEY, src, indent + (size_t)(endq - p), 1);
+            if (after > colon + 1) vr_push_tok(ln, VR_C_PUNCT, ":\xc2\xa0", 3, 0);
+            else vr_push_tok(ln, VR_C_PUNCT, ":", 1, 0);
+
+            size_t vlen = strlen(after);
+            int has_comma = vlen && after[vlen - 1] == ',';
+            if (has_comma) vlen--;
+            if (vlen) vr_push_tok(ln, vr_val_color(after, vlen), after, vlen, 0);
+            if (has_comma) vr_push_tok(ln, VR_C_PUNCT, ",", 1, 0);
+            return;
+        }
+        // Array string item: "value"[,]
+        size_t slen = strlen(p);
+        int has_comma = slen && p[slen - 1] == ',';
+        if (has_comma) slen--;
+        vr_push_tok(ln, VR_C_STR, src, indent + slen, 1);
+        if (has_comma) vr_push_tok(ln, VR_C_PUNCT, ",", 1, 0);
+        return;
+    }
+
+    // Bare value (number, true, false, null) or punctuation ({, }, [, ], ],)
+    size_t vlen = strlen(p);
+    int has_comma = vlen && p[vlen - 1] == ',';
+    if (has_comma) vlen--;
+    uint8_t col = vr_val_color(p, vlen);
+    if (col == VR_C_PUNCT) {
+        vr_push_tok(ln, VR_C_PUNCT, src, total, 1);
+    } else {
+        vr_push_tok(ln, col, src, indent + vlen, 1);
+        if (has_comma) vr_push_tok(ln, VR_C_PUNCT, ",", 1, 0);
+    }
+}
+
+static uint32_t vr_color(uint8_t c, uint32_t strong, uint32_t faint) {
+    switch (c) {
+    case VR_C_KEY: return 0x9cdcfeff;    // light blue
+    case VR_C_STR: return 0xa6e3a1ff;    // soft green
+    case VR_C_NUM: return 0xfab387ff;    // warm peach
+    case VR_C_BOOL: return 0xcba6f7ff;   // soft purple
+    case VR_C_NULL: return 0x89b4faff;   // muted blue
+    case VR_C_PUNCT: return 0xa6adc8ff;  // subtle gray
+    case VR_C_FAINT: return faint;
+    default: return strong;
+    }
+}
+
 static struct nf_data *vr_parse(FILE *f, const struct nf_data *was) {
     (void)was;
     struct vr_data *d = calloc(1, sizeof *d);
     if (!d) return NULL;
     d->serial = d->title = d->sub = d->place = "";
+    int in_content = 0;
     char *line = NULL;
     size_t cap = 0;
     ssize_t n;
     while ((n = getline(&line, &cap, f)) > 0) {
         while (n && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = 0;
         if (!strncmp(line, "line\t", 5) && d->nlines < VR_MAX_LINES) {
-            d->line[d->nlines].kind = VR_KIND_LINE;
-            d->line[d->nlines++].text = vr_keep_line(line + 5);
+            struct vr_line *ln = &d->line[d->nlines++];
+            if (in_content) {
+                ln->kind = VR_KIND_CONTENT;
+                ln->ntoks = 0;
+                vr_push_tok(ln, VR_C_TEXT, line + 5, strlen(line + 5), 1);
+            } else {
+                vr_tokenize_json(ln, line + 5);
+            }
             continue;
         }
         if (!strncmp(line, "section\t", 8) && d->nlines < VR_MAX_LINES) {
-            d->line[d->nlines].kind = VR_KIND_SECTION;
-            d->line[d->nlines++].text = vr_keep_line(line + 8);
+            struct vr_line *ln = &d->line[d->nlines++];
+            ln->kind = VR_KIND_SECTION;
+            ln->ntoks = 0;
+            vr_push_tok(ln, VR_C_FAINT, line + 8, strlen(line + 8), 0);
+            in_content = !strcmp(line + 8, "CONTENT");
             continue;
         }
         if (!strncmp(line, "button\t", 7) && d->nbuttons < VR_MAX_BUTTONS) {
@@ -194,11 +330,18 @@ static int vr_box(uint8_t *box, const struct vr_data *d, void *style) {
 
     void *lines = GAP(COL(NEW()), ZOOMED(2));
     for (size_t i = 0; i < d->nlines; i++) {
-        if (d->line[i].kind == VR_KIND_SECTION) {
+        const struct vr_line *ln = &d->line[i];
+        if (!ln->ntoks) continue;
+        if (ln->kind == VR_KIND_SECTION) {
             if (i) lines = ADD_FIXED(lines, DO(FLEX_NONE, F(SIZE, NEW(), ZOOMED(8))));
-            lines = ADD(lines, vr_fast_text(d->line[i].text, 12, faint));
+            lines = ADD(lines, vr_fast_text(ln->tok[0].text, 12, faint));
+        } else if (ln->ntoks == 1) {
+            lines = ADD(lines, vr_fast_text(ln->tok[0].text, 15, vr_color(ln->tok[0].color, strong, faint)));
         } else {
-            lines = ADD(lines, vr_fast_text(d->line[i].text, 15, strong));
+            void *row = DO(FLEX_WRAP, ROW(NEW()));
+            for (size_t k = 0; k < ln->ntoks; k++)
+                row = ADD_FIXED(row, vr_fast_text(ln->tok[k].text, 15, vr_color(ln->tok[k].color, strong, faint)));
+            lines = ADD(lines, row);
         }
     }
     lines = ADD_FIXED(lines, DO(FLEX_NONE, F(SIZE, NEW(), ZOOMED(8))));
