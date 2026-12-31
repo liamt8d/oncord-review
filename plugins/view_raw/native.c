@@ -12,7 +12,7 @@
 #define VR "ViewRaw"
 #define VR_WIDTH 720.0f
 #define VR_HEIGHT 0.88f
-#define VR_MAX_LINES 600
+#define VR_MAX_LINES 300
 #define VR_LINE_CHARS 240
 #define VR_MAX_BUTTONS 4
 
@@ -34,6 +34,23 @@ struct vr_data {
     } line[VR_MAX_LINES];
 };
 
+// Pre-fits a line once at parse time and turns leading ASCII spaces into NBSP so gpui keeps
+// indentation visually without changing the real JSON copied by Copy Raw JSON.
+static const char *vr_keep_line(const char *src) {
+    char fitted[VR_LINE_CHARS * 4 + 8];
+    char out[VR_LINE_CHARS * 4 + 8];
+    panel_fit(fitted, sizeof fitted, src, VR_LINE_CHARS);
+    size_t i = 0, o = 0;
+    while (fitted[i] == ' ' && o + 2 < sizeof out - 1) {
+        out[o++] = '\xc2';
+        out[o++] = '\xa0';
+        i++;
+    }
+    while (fitted[i] && o < sizeof out - 1) out[o++] = fitted[i++];
+    out[o] = 0;
+    return keep(o ? out : " ");
+}
+
 static struct nf_data *vr_parse(FILE *f, const struct nf_data *was) {
     (void)was;
     struct vr_data *d = calloc(1, sizeof *d);
@@ -46,12 +63,12 @@ static struct nf_data *vr_parse(FILE *f, const struct nf_data *was) {
         while (n && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = 0;
         if (!strncmp(line, "line\t", 5) && d->nlines < VR_MAX_LINES) {
             d->line[d->nlines].kind = VR_KIND_LINE;
-            d->line[d->nlines++].text = keep(line + 5);
+            d->line[d->nlines++].text = vr_keep_line(line + 5);
             continue;
         }
         if (!strncmp(line, "section\t", 8) && d->nlines < VR_MAX_LINES) {
             d->line[d->nlines].kind = VR_KIND_SECTION;
-            d->line[d->nlines++].text = keep(line + 8);
+            d->line[d->nlines++].text = vr_keep_line(line + 8);
             continue;
         }
         if (!strncmp(line, "button\t", 7) && d->nbuttons < VR_MAX_BUTTONS) {
@@ -86,6 +103,13 @@ static const char *vr_seen;
 static struct vr_data vr_now;
 static int vr_open;
 
+static void *vr_fast_text(const char *already_kept, int text_style, uint32_t rgba) {
+    buf t;
+    text(t, already_kept);
+    void *n = ((text_style_fn)at(TEXT_STYLE))(NEW(), (uint16_t)text_style);
+    return ((text_set_fn)at(TEXT_SET))(((text_color_fn)at(TEXT_COLOR))(n, rgba), t);
+}
+
 static void vr_close(void) {
     if (!vr_open) return;
     vr_open = 0;
@@ -118,8 +142,8 @@ static void vr_clicked(uint32_t button) {
 static void *vr_head(const struct vr_data *d, void *style) {
     uint32_t strong = *(uint32_t *)((uint8_t *)style + STYLE_TITLE), faint = (strong & ~0xffu) | 0xb0;
     void *head = DO(ITEMS_CENTER, GAP(ROW(NEW()), ZOOMED(12)));
-    void *words = ADD(GAP(COL(NEW()), ZOOMED(2)), dl_text(d->title, 80, 5, strong));
-    if (d->sub[0]) words = ADD(words, dl_text(d->sub, 160, 15, faint));
+    void *words = ADD(GAP(COL(NEW()), ZOOMED(2)), vr_fast_text(d->title, 5, strong));
+    if (d->sub[0]) words = ADD(words, vr_fast_text(d->sub, 15, faint));
     head = ADD(head, F(MIN_W, DO(OVERFLOW_HIDDEN, DO(FLEX_1, words)), 0));
     return ADD_FIXED(head, DO(FLEX_NONE, dl_button(DL_CLOSE, "oncord-view-raw-x", "", BARE, icon_named("XSmall", 0xffff), style)));
 }
@@ -154,8 +178,7 @@ static int vr_box(uint8_t *box, const struct vr_data *d, void *style) {
     cr_put(cr_node_style(&head), CR_S_SHRINK, 1, 0);
     if (dl_push(box, "oncord-view-raw-head", head, vr_clicked)) return -1;
 
-    static buf code_box;
-    buf any;
+    buf code_box, any;
     CALL_OUT((div_new_fn)at(DIV_NEW), code_box, (void *)(base + B->div_location));
     uint8_t *inter = *(uint8_t **)(code_box + DL_DIV_INTER);
     if (!inter || !(s = *(uint8_t **)(inter + DL_INTER_STYLE)) || inter[BX_ID_AT] != 0xff) return -1;
@@ -164,7 +187,7 @@ static int vr_box(uint8_t *box, const struct vr_data *d, void *style) {
     s[BX_DISPLAY] = 1, s[BX_DIRECTION] = 1;
     bx_fill(s, 0x00000040);
     bx_sides(s, BX_RADIUS, 8);
-    bx_sides(s, BX_PADDING, 14);
+    bx_sides(s, BX_PADDING, 16);
     s[DL_S_OVERFLOW + 1] = 3;
     cr_put(s, CR_S_SHRINK, 1, 1);
     cr_put(s, DL_S_MIN_SIZE + 8, 0, 0);
@@ -172,13 +195,13 @@ static int vr_box(uint8_t *box, const struct vr_data *d, void *style) {
     void *lines = GAP(COL(NEW()), ZOOMED(2));
     for (size_t i = 0; i < d->nlines; i++) {
         if (d->line[i].kind == VR_KIND_SECTION) {
-            void *lbl = dl_text(d->line[i].text, VR_LINE_CHARS, 12, faint);
             if (i) lines = ADD_FIXED(lines, DO(FLEX_NONE, F(SIZE, NEW(), ZOOMED(8))));
-            lines = ADD(lines, lbl);
+            lines = ADD(lines, vr_fast_text(d->line[i].text, 12, faint));
         } else {
-            lines = ADD(lines, dl_text(d->line[i].text[0] ? d->line[i].text : " ", VR_LINE_CHARS, 15, strong));
+            lines = ADD(lines, vr_fast_text(d->line[i].text, 15, strong));
         }
     }
+    lines = ADD_FIXED(lines, DO(FLEX_NONE, F(SIZE, NEW(), ZOOMED(8))));
     if (dl_push(code_box, "oncord-view-raw-code", lines, vr_clicked)) return -1;
     CALL_OUT((into_any_fn)at(DIV_INTO_ANY), any, code_box);
     ((push_fn)at(CHILDREN_PUSH))(box + DL_DIV_CHILDREN, any);

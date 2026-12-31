@@ -40,7 +40,7 @@ PARTLY_NATIVE = True
 RESTART_NEEDED = False
 
 FILE = "native-view-raw.txt"
-MAX_LINES = 600  # as in native.c
+MAX_LINES = 300  # as in native.c
 _LAST = {"json": "", "content": "", "id": ""}
 
 SETTINGS = define_settings(
